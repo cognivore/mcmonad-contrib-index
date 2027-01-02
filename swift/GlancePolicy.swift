@@ -1,4 +1,5 @@
 import Foundation
+import MCWindowModel
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 
@@ -49,34 +50,34 @@ struct GlancePolicy: Sendable {
     /// The N minutes: no window is read for input more often than this.
     static let every: TimeInterval = 120
 
-    private(set) var lastGlance: [UInt32: Date] = [:]
+    private(set) var lastGlance: [WindowTarget: Date] = [:]
     /// Windows owed a look, with when they first became owed.
-    private(set) var owed: [UInt32: Date] = [:]
+    private(set) var owed: [WindowTarget: Date] = [:]
 
-    mutating func noteIntense(_ id: UInt32, at date: Date) {
-        if owed[id] == nil { owed[id] = date }
+    mutating func noteIntense(_ target: WindowTarget, at date: Date) {
+        if owed[target] == nil { owed[target] = date }
     }
 
-    mutating func noteGlanced(_ id: UInt32, at date: Date) {
-        lastGlance[id] = date
-        owed[id] = nil
+    mutating func noteGlanced(_ target: WindowTarget, at date: Date) {
+        lastGlance[target] = date
+        owed[target] = nil
     }
 
     /// The window to look at now, if any: an owed window whose last look is
     /// `every` old — `preferring` first (the focused one), then the one owed
     /// longest. `skip` are windows that may not be read now (the app that
     /// holds secure input); they stay owed.
-    func due(at date: Date, preferring: UInt32?, skip: Set<UInt32> = []) -> UInt32? {
-        let ready = owed.filter { id, _ in
-            !skip.contains(id) && lastGlance[id].map { date.timeIntervalSince($0) >= Self.every } ?? true
+    func due(at date: Date, preferring: WindowTarget?, skip: Set<WindowTarget> = []) -> WindowTarget? {
+        let ready = owed.filter { target, _ in
+            !skip.contains(target) && lastGlance[target].map { date.timeIntervalSince($0) >= Self.every } ?? true
         }
         if let p = preferring, ready[p] != nil { return p }
-        return ready.min { ($0.value, $0.key) < ($1.value, $1.key) }?.key
+        return ready.min { ($0.value, $0.key.windowId) < ($1.value, $1.key.windowId) }?.key
     }
 
     /// Forgets windows that no longer exist.
-    mutating func keep(only ids: Set<UInt32>) {
-        lastGlance = lastGlance.filter { ids.contains($0.key) }
-        owed = owed.filter { ids.contains($0.key) }
+    mutating func keep(only targets: Set<WindowTarget>) {
+        lastGlance = lastGlance.filter { targets.contains($0.key) }
+        owed = owed.filter { targets.contains($0.key) }
     }
 }

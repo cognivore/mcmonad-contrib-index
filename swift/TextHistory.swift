@@ -1,5 +1,6 @@
 import Foundation
 import MCSearch
+import MCWindowModel
 
 // AI-generated text: model claude-opus-5-5; reasoning effort unavailable (not exposed by the harness).
 
@@ -44,7 +45,6 @@ struct TextHistory: Sendable {
     }
 
     struct Window: Sendable {
-        let pid: Int32
         var app: String
         var title: String
         var tag: String?
@@ -73,7 +73,7 @@ struct TextHistory: Sendable {
         }
     }
 
-    private(set) var windows: [UInt32: Window] = [:]
+    private(set) var windows: [WindowTarget: Window] = [:]
     private var order = 0
 
     var lineCount: Int { windows.values.reduce(0) { $0 + $1.lines.count } }
@@ -115,40 +115,40 @@ struct TextHistory: Sendable {
     /// The windows the window manager has now, from its latest snapshot.
     /// Titles go into the history as they change; a window missing from
     /// the snapshot is closed (and opens again if it comes back).
-    mutating func noteWindows(_ present: [(id: UInt32, pid: Int32, app: String, title: String, tag: String?)], at date: Date) {
-        var seen = Set<UInt32>()
-        for w in present {
-            seen.insert(w.id)
-            if windows[w.id]?.pid != w.pid {
-                windows[w.id] = nil
-                windows[w.id] = Window(pid: w.pid, app: w.app, title: w.title, tag: w.tag)
-            } else {
-                windows[w.id]?.app = w.app
-                windows[w.id]?.title = w.title
-                windows[w.id]?.tag = w.tag
-                windows[w.id]?.closedAt = nil
-            }
-            windows[w.id]?.see(.title, w.title, at: date, order: &order)
+    @discardableResult
+    mutating func noteWindows(_ present: [(target: WindowTarget, app: String, title: String, tag: String?)],
+                              at date: Date) -> Set<WindowTarget> {
+        let seen = Set(present.map(\.target))
+        let numbers = Set(seen.map(\.windowId))
+        for target in windows.keys where !seen.contains(target) {
+            // A new owner retires the old history even if it was already closed.
+            if numbers.contains(target.windowId) { windows[target] = nil }
+            else if windows[target]?.closedAt == nil { windows[target]?.closedAt = date }
         }
-        for (id, window) in windows where window.closedAt == nil && !seen.contains(id) {
-            windows[id]?.closedAt = date
+        for (target, app, title, tag) in present {
+            if windows[target] == nil { windows[target] = Window(app: app, title: title, tag: tag) }
+            windows[target]?.app = app
+            windows[target]?.title = title
+            windows[target]?.tag = tag
+            windows[target]?.closedAt = nil
+            windows[target]?.see(.title, title, at: date, order: &order)
         }
+        return seen
     }
 
     /// Rows just read off a window. A new row that the row it replaced
     /// begins is that row, longer (text typed at the end of a line): it is
     /// one sighting, first seen when the shorter one was.
-    mutating func record(_ id: UInt32, rows: [String], replaced: [String] = [], at date: Date) {
-        guard windows[id] != nil else { return }
+    mutating func record(_ target: WindowTarget, rows: [String], replaced: [String] = [], at date: Date) {
         let shorter = replaced.filter(Self.meaningful).map(Self.key)
         for row in rows {
-            windows[id]?.see(.screen, row, replacing: shorter, at: date, order: &order)
+            windows[target]?.see(.screen, row, replacing: shorter, at: date, order: &order)
         }
     }
 
-    mutating func noteInput(_ id: UInt32, at date: Date) {
-        windows[id]?.activeMinutes.insert(Int(date.timeIntervalSince1970 / 60))
-        windows[id]?.lastInput = date
+    mutating func noteInput(_ target: WindowTarget, at date: Date) {
+        windows[target]?.activeMinutes.insert(Int(date.timeIntervalSince1970 / 60))
+        windows[target]?.lastInput = date
     }
 
     // MARK: - Forgetting
@@ -200,25 +200,28 @@ extension HistoryEvidence {
     static let hitsPerWindow = 6_000
     static let closedShown = 12
 
-    /// `onScreen(id)` is the keys of the rows the index sees on that window
+    /// `onScreen(target)` gives the keys of the rows the index sees on that window
     /// now (they are in its `text` already). `clock` formats a time of day.
     static func select(
         _ history: TextHistory,
-        windows ids: [UInt32],
-        onScreen: (UInt32) -> Set<String>,
+        windows targets: [WindowTarget],
+        onScreen: (WindowTarget) -> Set<String>,
         terms: [String],
         budget: Int,
         clock: (Date) -> String
     ) -> HistoryEvidence {
         let needles = Set(terms).map(variants)
-        let open = Set(ids)
-        let closedIDs = history.windows
-            .filter { $0.value.closedAt != nil && !open.contains($0.key) }
-            .compactMap { id, w in w.closedAt.map { (id: id, date: $0) } }
-            .sorted { $0.date > $1.date }.map(\.id)
+        let open = Set(targets.map(\.windowId))
+        // A whole app can close in one snapshot. Break ties before applying
+        // the evidence cap so that a hash seed cannot select the excerpts.
+        let closedTargets = history.windows.compactMap { target, w -> (target: WindowTarget, date: Date)? in
+            guard let date = w.closedAt, !open.contains(target.windowId) else { return nil }
+            return (target, date)
+        }.sorted { $0.date == $1.date ? $0.target.windowId < $1.target.windowId : $0.date > $1.date }
+         .map(\.target)
 
         struct Candidate {
-            let id: UInt32
+            let target: WindowTarget
             let window: TextHistory.Window
             let lines: [TextHistory.Sighting]
             let hits: [Int]
@@ -226,9 +229,9 @@ extension HistoryEvidence {
         }
         var candidates: [Candidate] = []
         var closedCount = 0
-        for id in ids + closedIDs {
-            guard let w = history.windows[id] else { continue }
-            let visible = w.closedAt == nil ? onScreen(id) : []
+        for target in targets + closedTargets {
+            guard let w = history.windows[target] else { continue }
+            let visible = w.closedAt == nil ? onScreen(target) : []
             let lines = w.sightings.filter { s in
                 s.kind == .title ? s.text != w.title || w.closedAt != nil : !visible.contains(s.key)
             }
@@ -243,12 +246,12 @@ extension HistoryEvidence {
                 guard closedCount < closedShown, closedCount < 4 || score > 0 else { continue }
                 closedCount += 1
             }
-            candidates.append(Candidate(id: id, window: w, lines: lines, hits: hits, score: score))
+            candidates.append(Candidate(target: target, window: w, lines: lines, hits: hits, score: score))
         }
 
         let recent = min(recentPerWindow, budget / (2 * max(1, candidates.count)))
         var hitBudget = max(0, budget - recent * candidates.count)
-        var selected: [UInt32: [String]] = [:]
+        var selected: [WindowTarget: [String]] = [:]
         for c in candidates.sorted(by: { $0.score > $1.score }) {
             let limit = min(hitsPerWindow, hitBudget)
             var remaining = limit
@@ -276,20 +279,20 @@ extension HistoryEvidence {
             for i in c.lines.indices.sorted(by: { c.lines[$0].lastSeen > c.lines[$1].lastSeen }) {
                 guard take(i) else { break }
             }
-            selected[c.id] = chosen.keys.sorted().compactMap { chosen[$0] }
+            selected[c.target] = chosen.keys.sorted().compactMap { chosen[$0] }
         }
 
-        var windows: [UInt32: ForWindow] = [:]
+        var windows: [WindowTarget: ForWindow] = [:]
         var closed: [Closed] = []
         for c in candidates {
             let w = c.window
-            let earlier = selected[c.id] ?? []
+            let earlier = selected[c.target] ?? []
             if let date = w.closedAt {
-                closed.append(Closed(id: c.id, app: w.app, title: w.title, workspace: w.tag,
+                closed.append(Closed(id: c.target.windowId, app: w.app, title: w.title, workspace: w.tag,
                                      closedAt: clock(date), earlier: earlier))
             } else {
-                windows[c.id] = ForWindow(earlier: earlier, lastActive: w.lastInput.map(clock),
-                                          activeMinutes: w.activeMinutes.count)
+                windows[c.target] = ForWindow(earlier: earlier, lastActive: w.lastInput.map(clock),
+                                              activeMinutes: w.activeMinutes.count)
             }
         }
         return HistoryEvidence(windows: windows, closed: closed)

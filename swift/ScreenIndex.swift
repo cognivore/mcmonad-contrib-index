@@ -69,6 +69,12 @@ package final class ScreenIndex {
         package let lower: String
         /// Changes when the words change; the "what's up" cache keys on it.
         package let textHash: Int
+
+        package init(_ text: String) {
+            self.text = text
+            lower = text.lowercased()
+            textHash = text.hashValue
+        }
     }
 
     package static let idleAfter: TimeInterval = 180
@@ -92,19 +98,16 @@ package final class ScreenIndex {
 
     /// A disabled index retains neither text nor evidence of earlier reads.
     private struct Session {
-        var readings: [UInt32: Reading] = [:]
+        var readings: [WindowTarget: Reading] = [:]
         var scheduled = false
         var history = TextHistory()
         var pulse = InputPulse()
         var policy = GlancePolicy()
         /// Unambiguous windows in screen-first order.
-        var order: [UInt32] = []
-        var focused: UInt32?
-        /// Each managed window's process, to know which belong to the app that
-        /// holds secure input.
-        var pids: [UInt32: Int32] = [:]
+        var order: [WindowTarget] = []
+        var focused: WindowTarget?
         /// The running pass: windows not yet looked at, displayed first.
-        var pass: [UInt32] = []
+        var pass: [WindowTarget] = []
         var forced = false
         /// The user's last input as of the pass that ran last; the next idle
         /// pass waits for input after it.
@@ -128,7 +131,7 @@ package final class ScreenIndex {
     private var periodic: Timer?
     /// A read holds only the IDs that still belong to its original
     /// owners. Revocation is permanent for the duration of this read.
-    private var inFlight: Set<UInt32>?
+    private var inFlight: Set<WindowTarget>?
     private var openedSettings = false
     private var noticedReplacement = false
     private static let deniedFor: Duration = .seconds(90)
@@ -143,7 +146,7 @@ package final class ScreenIndex {
     /// Windows the running pass has still to look at.
     package var passRemaining: Int { session.pass.count }
 
-    package func entry(for windowId: UInt32) -> Entry? { session.readings[windowId]?.entry }
+    package func entry(for target: WindowTarget) -> Entry? { session.readings[target]?.entry }
 
     /// One line for the menubar.
     package var status: String {
@@ -168,13 +171,13 @@ package final class ScreenIndex {
     /// Windows that may not be read now: those of the app holding secure
     /// input (a password is being typed), as the session names it; every
     /// window when secure input is on and no app is named.
-    private func guardedWindows() -> Set<UInt32> {
+    private func guardedWindows() -> Set<WindowTarget> {
         guard IsSecureEventInputEnabled() else { return [] }
         let metadata = CGSessionCopyCurrentDictionary() as? [String: Any]
         guard let pid = (metadata?["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 else {
             return Set(session.order)
         }
-        return Set(session.pids.filter { $0.value == pid }.keys)
+        return Set(session.order.lazy.filter { $0.pid == pid })
     }
 
     /// The HID system's running counts of keys, clicks and scroll steps.
@@ -212,14 +215,14 @@ package final class ScreenIndex {
     /// a day); the rest stay until re-read. Titles go into the history.
     package func noteSnapshot(_ snapshot: OverlaySnapshot) {
         guard isEnabled else { return }
-        let windows = snapshot.uniqueWindows
-        let current = Dictionary(uniqueKeysWithValues: windows.map { ($0.window.windowId, $0.window.pid) })
-        let kept = Set(current.keys.filter { session.pids[$0] == current[$0] })
-        session.pids = current
-        session.order = windows.map(\.window.windowId)
-        session.focused = snapshot.screens.lazy.flatMap(\.windows).first { $0.isFocused && current[$0.windowId] != nil }?.windowId
-        session.history.noteWindows(windows.map { w, tag in (w.windowId, w.pid, w.appName ?? "?", w.title ?? "", tag) }, at: Date())
-        for id in session.readings.keys where !kept.contains(id) { session.readings[id] = nil }
+        let windows = snapshot.uniqueWindows.compactMap { w, tag in
+            w.target.map { ($0, w.appName ?? "?", w.title ?? "", tag) }
+        }
+        let kept = session.history.noteWindows(windows, at: Date())
+        session.order = windows.map(\.0)
+        session.focused = snapshot.screens.lazy.flatMap(\.windows).filter(\.isFocused)
+            .compactMap(\.target).first(where: kept.contains)
+        for target in session.readings.keys where !kept.contains(target) { session.readings[target] = nil }
         session.policy.keep(only: kept)
         session.pass.removeAll { !kept.contains($0) }
         inFlight?.formIntersection(kept)
@@ -264,12 +267,12 @@ package final class ScreenIndex {
         requestSoon(after: 0)
     }
 
-    /// What the history says about `windows` for a question with `terms`.
-    package func evidence(windows: [UInt32], terms: [String], budget: Int) -> HistoryEvidence {
-        let onScreen: (UInt32) -> Set<String> = { [readings = session.readings] id in
-            Set((readings[id]?.page.rows ?? []).map(TextHistory.key))
+    /// Select from the same unambiguous owners as the current readings.
+    package func evidence(terms: [String], budget: Int) -> HistoryEvidence {
+        let onScreen: (WindowTarget) -> Set<String> = { [readings = session.readings] target in
+            Set((readings[target]?.page.rows ?? []).map(TextHistory.key))
         }
-        return HistoryEvidence.select(session.history, windows: windows, onScreen: onScreen, terms: terms,
+        return HistoryEvidence.select(session.history, windows: session.order, onScreen: onScreen, terms: terms,
                                       budget: budget, clock: Self.hhmm)
     }
 
@@ -299,14 +302,14 @@ package final class ScreenIndex {
         // due. No window of the app holding secure input is read either way.
         let guarded = guardedWindows()
         let inPass = session.forced || (idlePass && !session.pass.isEmpty)
-        let ids: [UInt32]
+        let targets: [WindowTarget]
         if inPass {
             if !guarded.isEmpty { session.pass.removeAll { guarded.contains($0) } }
             guard !session.pass.isEmpty else { endPass(); return }
-            ids = session.pass
+            targets = session.pass
         } else {
-            guard awake, let id = session.policy.due(at: Date(), preferring: session.focused, skip: guarded) else { return }
-            ids = [id]
+            guard awake, let target = session.policy.due(at: Date(), preferring: session.focused, skip: guarded) else { return }
+            targets = [target]
         }
 
         // Only now, with something to read, ask whether reading is allowed.
@@ -331,18 +334,18 @@ package final class ScreenIndex {
         session.deniedSince = nil
         if availability == .denied { availability = .ready }
 
-        await step(ids: ids, inPass: inPass) {
-            await Self.look(ids: ids, pids: session.pids, readings: session.readings, displays: CaptureGeometry.attachedDisplays(),
+        await step(targets: targets, inPass: inPass) {
+            await Self.look(targets: targets, readings: session.readings, displays: CaptureGeometry.attachedDisplays(),
                             budget: inPass ? Self.passBudget : Self.glanceBudget, limit: inPass ? Self.readsPerStep : 1)
         }
     }
 
-    typealias Batch = (pages: [UInt32: (WindowPage, GlanceWork)], examined: Set<UInt32>)
+    typealias Batch = (pages: [WindowTarget: (WindowPage, GlanceWork)], examined: Set<WindowTarget>)
 
     /// Only publish results for owners present throughout the asynchronous read.
-    func step(ids: [UInt32], inPass: Bool, capture: () async -> Batch) async {
+    func step(targets: [WindowTarget], inPass: Bool, capture: () async -> Batch) async {
         guard isEnabled, inFlight == nil else { return }
-        inFlight = Set(ids.filter { session.pids[$0] != nil })
+        inFlight = Set(targets).intersection(session.order)
         defer { inFlight = nil }
         let started = Date()
         let (looked, examined) = await capture()
@@ -353,18 +356,18 @@ package final class ScreenIndex {
         let now = Date()
         let known = authorised.subtracting(guardedWindows())
         var changed = false, read = 0, pixels = 0
-        for (id, result) in looked where known.contains(id) {
+        for (target, result) in looked where known.contains(target) {
             let (page, work) = result
-            session.policy.noteGlanced(id, at: now)
+            session.policy.noteGlanced(target, at: now)
             if work.reads > 0 { read += 1; pixels += work.readPixels }
-            session.history.record(id, rows: work.newRows, replaced: work.replacedRows, at: now)
+            session.history.record(target, rows: work.newRows, replaced: work.replacedRows, at: now)
             let rows = page.rows
-            session.history.record(id, rows: rows, at: now)
+            session.history.record(target, rows: rows, at: now)
             let text = rows.joined(separator: "\n")
-            if let cached = session.readings[id]?.entry, cached.text == text {
-                session.readings[id] = (page, cached)
+            if let cached = session.readings[target]?.entry, cached.text == text {
+                session.readings[target] = (page, cached)
             } else {
-                session.readings[id] = (page, Entry(text: text, lower: text.lowercased(), textHash: text.hashValue))
+                session.readings[target] = (page, Entry(text))
                 changed = true
             }
             if let fault = work.fault {
@@ -375,8 +378,8 @@ package final class ScreenIndex {
         // list, excluded from capture, a failed query) waits its turn like
         // one that was read: else it is due again every tick, and while it
         // is focused no other owed window is ever looked at.
-        for id in (inPass ? Array(examined) : ids) where known.contains(id) && looked[id] == nil {
-            session.policy.noteGlanced(id, at: now)
+        for target in (inPass ? Array(examined) : targets) where known.contains(target) && looked[target] == nil {
+            session.policy.noteGlanced(target, at: now)
         }
         if !inPass, !known.isDisjoint(with: looked.keys) { session.lastGlance = now }
         if inPass {
@@ -415,10 +418,10 @@ package final class ScreenIndex {
     /// windows, the captured image and Vision's observations are not
     /// Sendable, so none of them come back: each looked-at window's page,
     /// updated, and what reading it cost. Windows are looked at in order
-    /// until `limit` of them needed reading; `examined` is every id looked
+    /// until `limit` of them needed reading; `examined` is every target looked
     /// at (a window that cannot be captured counts as examined).
     private nonisolated static func look(
-        ids: [UInt32], pids: [UInt32: Int32], readings: [UInt32: Reading],
+        targets: [WindowTarget], readings: [WindowTarget: Reading],
         displays: [CaptureGeometry.Display], budget: Int, limit: Int
     ) async -> Batch {
         let capture: WindowCapture
@@ -428,25 +431,24 @@ package final class ScreenIndex {
             logger.error("Shareable windows unavailable: \(error.localizedDescription, privacy: .private)")
             return ([:], [])
         }
-        var out: [UInt32: (WindowPage, GlanceWork)] = [:]
-        var examined = Set<UInt32>()
+        var out: [WindowTarget: (WindowPage, GlanceWork)] = [:]
+        var examined = Set<WindowTarget>()
         var readCount = 0
-        for id in ids {
+        for target in targets {
             if readCount >= limit { break }
-            examined.insert(id)
-            guard let pid = pids[id], let target = WindowTarget(observed: (id, pid)) else { continue }
+            examined.insert(target)
             let image: CGImage
             do {
                 guard let captured = try await capture.image(of: target) else { continue }
                 image = captured
             } catch {
-                logger.debug("Capture failed for wid=\(id): \(error.localizedDescription, privacy: .private)")
+                logger.debug("Capture failed for wid=\(target.windowId): \(error.localizedDescription, privacy: .private)")
                 continue
             }
-            var page = readings[id]?.page ?? WindowPage()
+            var page = readings[target]?.page ?? WindowPage()
             guard let work = page.read(image, budget: budget, fullBudget: passBudget) else { continue }
             if work.reads > 0 { readCount += 1 }
-            out[id] = (page, work)
+            out[target] = (page, work)
         }
         return (out, examined)
     }
